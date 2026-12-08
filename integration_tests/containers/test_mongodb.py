@@ -92,6 +92,19 @@ async def run_worker() -> None:
                 if item is None:
                     break
                 print(json.dumps(item), flush=True)
+        elif mode == "add_turns":
+            # One add_items call per turn of two items, like a real agent run.
+            # The first turn can race the concurrent creation of the session
+            # metadata document; a single retry is the documented remedy.
+            for turn in range(count):
+                batch = [
+                    {"role": "user", "content": f"{tag}-turn-{turn}-user"},
+                    {"role": "user", "content": f"{tag}-turn-{turn}-reply"},
+                ]
+                try:
+                    await session.add_items(batch)
+                except DuplicateKeyError:
+                    await session.add_items(batch)
         else:
             raise SystemExit(f"unknown worker mode: {mode}")
     finally:
@@ -147,10 +160,10 @@ async def run_workers_concurrently(
     mongodb_uri: str,
     store: Store,
     session_id: str,
-    tags: tuple[str, str],
+    tags: Sequence[str],
     count: int,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Run two cross-process workers at the same time and return their outputs."""
+) -> list[list[dict[str, Any]]]:
+    """Run cross-process workers at the same time and return their outputs."""
     procs = [
         await asyncio.create_subprocess_exec(
             sys.executable,
@@ -173,7 +186,7 @@ async def run_workers_concurrently(
         if proc.returncode != 0:
             raise AssertionError(f"worker {mode} failed:\n{stderr.decode(errors='replace')}")
         outputs.append([json.loads(line) for line in stdout.decode().splitlines() if line])
-    return outputs[0], outputs[1]
+    return outputs
 
 
 @pytest.fixture(scope="module")
@@ -480,3 +493,83 @@ async def test_runner_roundtrip_persists_turns(store: Store) -> None:
     history = await fresh.get_items()
     assert any("Golden Gate Bridge" in str(item.get("content", "")) for item in history)
     assert any("What state is it in?" in str(item.get("content", "")) for item in history)
+
+
+async def test_performance_cost_shape(store: Store, mongodb_uri: str) -> None:
+    """Report the adapter's measured cost shape against a real server.
+
+    Timings are printed, not asserted: local numbers characterize the cost
+    shape (round trips per turn, latency growth with history size, concurrent
+    writer throughput), not Atlas cluster-tier scaling. The assertions cover
+    the correctness outcomes the measurements depend on.
+    """
+    session = make_session(store, "benchmark")
+
+    # One write warms the index-creation path out of the measurements.
+    await session.add_items([user_item("warm-up")])
+
+    # Sequential turns: each add_items is one logical turn of two items and
+    # costs two round trips (seq reservation plus one document insert).
+    turns = 200
+    start = time.perf_counter()
+    for turn in range(turns):
+        await session.add_items([user_item(f"turn-{turn}-user"), user_item(f"turn-{turn}-reply")])
+    sequential_seconds = time.perf_counter() - start
+
+    history = contents(await session.get_items())
+    assert len(history) == turns * 2 + 1
+    assert history[0] == "warm-up"
+    assert history[-1] == f"turn-{turns - 1}-reply"
+
+    # Unbounded reads scan the full history; limited reads use the indexed
+    # descending-window path.
+    async def mean_read_seconds(limit: int | None) -> float:
+        durations = []
+        for _ in range(10):
+            read_start = time.perf_counter()
+            await session.get_items(limit=limit)
+            durations.append(time.perf_counter() - read_start)
+        return sum(durations) / len(durations)
+
+    assert len(await session.get_items(limit=50)) == 50
+    full_read_seconds = await mean_read_seconds(None)
+    limited_read_seconds = await mean_read_seconds(50)
+
+    # Four processes write turns to one session at the same time. The wall
+    # time includes worker startup, so it bounds real deployment throughput
+    # from below.
+    workers = ("w0", "w1", "w2", "w3")
+    turns_per_worker = 50
+    concurrent_session = "benchmark-concurrent"
+    start = time.perf_counter()
+    await run_workers_concurrently(
+        "add_turns",
+        mongodb_uri,
+        store,
+        concurrent_session,
+        tags=workers,
+        count=turns_per_worker,
+    )
+    concurrent_seconds = time.perf_counter() - start
+
+    concurrent = make_session(store, concurrent_session)
+    merged = contents(await concurrent.get_items())
+    assert len(merged) == len(workers) * turns_per_worker * 2
+    for tag in workers:
+        stream = [item for item in merged if item.startswith(f"{tag}-")]
+        assert stream == [
+            f"{tag}-turn-{turn}-{part}"
+            for turn in range(turns_per_worker)
+            for part in ("user", "reply")
+        ]
+
+    print(
+        "\nMONGODB_SESSION_BENCHMARK"
+        f" items={turns * 2 + 1}"
+        f" sequential_turns_per_second={turns / sequential_seconds:.1f}"
+        f" mean_turn_seconds={sequential_seconds / turns:.4f}"
+        f" mean_full_read_seconds={full_read_seconds:.4f}"
+        f" mean_limited_read_seconds={limited_read_seconds:.4f}"
+        f" concurrent_turns_per_second={len(workers) * turns_per_worker / concurrent_seconds:.1f}"
+        f" workers={len(workers)}"
+    )
