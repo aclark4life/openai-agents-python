@@ -2,8 +2,8 @@
 Example demonstrating how to access reasoning summaries when a model returns them.
 
 Some models, like gpt-6.2-sol, provide reasoning summaries in addition to the regular content.
-This example shows how to access that content from both streaming and non-streaming responses,
-and verifies that the requested summary was returned.
+This example shows how to access that content from both streaming and non-streaming responses.
+A model can return an answer without a summary even when one is requested.
 
 To run this example, you need to:
 1. Set your OPENAI_API_KEY environment variable
@@ -26,26 +26,31 @@ from agents.models.interface import ModelTracing
 from agents.models.openai_provider import OpenAIProvider
 
 MODEL_NAME = os.getenv("REASONING_MODEL_NAME") or "gpt-6.2-sol"
+INSTRUCTIONS = "You are a helpful assistant that explains your reasoning step by step."
+QUESTION = (
+    "A recursive function uses T(n) = 2 * T(n - 1) + 1 with T(0) = 1. "
+    "Compute T(20) and derive a closed form."
+)
 
 
 async def stream_with_reasoning_content():
     """
     Example of streaming a response from a model that provides reasoning content.
-    The reasoning content will be emitted as separate events.
+    If present, the summary is emitted as separate events.
     """
     provider = OpenAIProvider()
     model = provider.get_model(MODEL_NAME)
 
     print("\n=== Streaming Example ===")
-    print("Prompt: Write a haiku about recursion in programming")
+    print(f"Prompt: {QUESTION}")
 
     reasoning_content = ""
     regular_content = ""
 
     output_text_already_started = False
     async for event in model.stream_response(
-        system_instructions="You are a helpful assistant that writes creative content.",
-        input="Write a haiku about recursion in programming",
+        system_instructions=INSTRUCTIONS,
+        input=QUESTION,
         model_settings=ModelSettings(reasoning=Reasoning(effort="high", summary="auto")),
         tools=[],
         output_schema=None,
@@ -67,7 +72,7 @@ async def stream_with_reasoning_content():
             print(f"\033[32m{event.delta}\033[0m", end="", flush=True)
             regular_content += event.delta
     if not reasoning_content:
-        raise RuntimeError(f"Model {MODEL_NAME} returned no reasoning summary deltas.")
+        print("\nNo reasoning summary was returned.")
     if not regular_content:
         raise RuntimeError(f"Model {MODEL_NAME} returned no output text deltas.")
     print("\n")
@@ -76,21 +81,17 @@ async def stream_with_reasoning_content():
 async def get_response_with_reasoning_content():
     """
     Example of getting a complete response from a model that provides reasoning content.
-    The reasoning content will be available as a separate item in the response.
+    If present, the summary is part of a reasoning item in the response.
     """
     provider = OpenAIProvider()
     model = provider.get_model(MODEL_NAME)
 
     print("\n=== Non-streaming Example ===")
-    prompt = (
-        "A recursive function uses T(n) = 2 * T(n - 1) + 1 with T(0) = 1. "
-        "Compute T(20) and derive a closed form."
-    )
-    print(f"Prompt: {prompt}")
+    print(f"Prompt: {QUESTION}")
 
     response = await model.get_response(
-        system_instructions="You are a helpful assistant that explains technical concepts clearly.",
-        input=prompt,
+        system_instructions=INSTRUCTIONS,
+        input=QUESTION,
         model_settings=ModelSettings(reasoning=Reasoning(effort="high", summary="auto")),
         tools=[],
         output_schema=None,
@@ -118,13 +119,11 @@ async def get_response_with_reasoning_content():
     reasoning_content = "\n".join(reasoning_parts)
     regular_content = "\n".join(regular_parts)
 
-    if not reasoning_content:
-        raise RuntimeError(f"Model {MODEL_NAME} returned no reasoning summary.")
     if not regular_content:
         raise RuntimeError(f"Model {MODEL_NAME} returned no regular output content.")
 
     print("\n\n### Reasoning Content:")
-    print(reasoning_content)
+    print(reasoning_content or "No reasoning summary was returned.")
     print("\n\n### Regular Content:")
     print(regular_content)
     print("\n")
